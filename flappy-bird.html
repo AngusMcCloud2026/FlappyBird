@@ -1,0 +1,532 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<title>Flappy Bird</title>
+<style>
+  html, body { height: 100%; }
+  body {
+    margin: 0;
+    background: #0e0f12;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    overflow: hidden;
+    overscroll-behavior: none;
+    -webkit-tap-highlight-color: transparent;
+    user-select: none;
+    -webkit-user-select: none;
+    touch-action: none;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  }
+  #wrap { position: relative; line-height: 0; }
+  canvas {
+    display: block;
+    touch-action: none;
+    background: #4ec0ca;
+    box-shadow: 0 12px 44px rgba(0, 0, 0, 0.45);
+    border-radius: 4px;
+  }
+  #mute {
+    position: absolute;
+    top: 10px;
+    right: 10px;
+    width: 42px;
+    height: 42px;
+    border: none;
+    border-radius: 10px;
+    background: rgba(0, 0, 0, 0.28);
+    color: #fff;
+    font-size: 20px;
+    line-height: 1;
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    -webkit-tap-highlight-color: transparent;
+    touch-action: manipulation;
+    z-index: 2;
+  }
+  #mute:active { background: rgba(0, 0, 0, 0.45); }
+</style>
+</head>
+<body>
+  <div id="wrap">
+    <canvas id="cv"></canvas>
+    <button id="mute" aria-label="Toggle sound">🔇</button>
+  </div>
+
+<script>
+'use strict';
+
+/* ============================================================================
+   Flappy Bird — single-file homage. Portrait playfield, letterboxed to fit any
+   screen (Mac or iPhone). Tap / click / Space to flap.
+   ========================================================================== */
+
+/* ---------- Fixed internal resolution (letterboxed to the viewport) -------- */
+const W = 400, H = 640;
+const GROUND_H = 96;
+const FLOOR_Y = H - GROUND_H;
+
+const cv = document.getElementById('cv');
+const ctx = cv.getContext('2d');
+
+/* Crisp rendering on Retina: render at devicePixelRatio, then scale once. */
+const DPR = Math.min(2, window.devicePixelRatio || 1);
+cv.width = W * DPR;
+cv.height = H * DPR;
+ctx.scale(DPR, DPR);
+
+/* Keep the same aspect ratio everywhere — scale the *display* size, not the
+   internal resolution, so gameplay is identical on every device. */
+const wrap = document.getElementById('wrap');
+function resize() {
+  const s = Math.min(window.innerWidth / W, window.innerHeight / H);
+  const cw = Math.round(W * s), ch = Math.round(H * s);
+  cv.style.width = cw + 'px';
+  cv.style.height = ch + 'px';
+  wrap.style.width = cw + 'px';
+  wrap.style.height = ch + 'px';
+}
+window.addEventListener('resize', resize);
+window.addEventListener('orientationchange', resize);
+resize();
+
+/* ---------- Helpers ---------- */
+function clamp(v, a, b) { return v < a ? a : v > b ? b : v; }
+
+/* ---------- Persistent storage (fb_ prefix) ---------- */
+const STORE = {
+  get best()   { return parseInt(localStorage.getItem('fb_best') || '0', 10) || 0; },
+  set best(v)  { localStorage.setItem('fb_best', String(v)); },
+  get muted()  { return localStorage.getItem('fb_muted') === '1'; }, // sound ON by default
+  set muted(v) { localStorage.setItem('fb_muted', v ? '1' : '0'); },
+};
+
+/* ---------- Audio: HTML5 <audio> + runtime-generated WAV ----------
+   Web Audio (AudioContext) is unavailable in some Safari setups (Lockdown Mode /
+   anti-fingerprinting), so we synthesize WAV clips and play them through plain
+   <audio> elements, which those privacy modes leave working. Still one file. */
+let muted = STORE.muted;
+let audioErr = '', audioPrimed = false;
+const RATE = 44100;
+
+/* synth helpers — add waveforms into a Float32 sample buffer */
+function oscAdd(buf, freq, start, dur, vol, type, decay) {
+  const s0 = Math.floor(start * RATE), s1 = Math.min(buf.length, Math.floor((start + dur) * RATE));
+  for (let i = s0; i < s1; i++) {
+    const t = (i - s0) / RATE, ph = 2 * Math.PI * freq * t;
+    const w = type === 'triangle' ? Math.asin(Math.sin(ph)) * (2 / Math.PI)
+            : type === 'sine'     ? Math.sin(ph)
+            :                       (Math.sin(ph) >= 0 ? 1 : -1);
+    buf[i] += w * vol * Math.min(1, t / 0.005) * Math.exp(-t / (dur * (decay || 0.5)));
+  }
+}
+function sweepAdd(buf, f0, f1, start, dur, vol, decay) {
+  const s0 = Math.floor(start * RATE), s1 = Math.min(buf.length, Math.floor((start + dur) * RATE));
+  let phase = 0;
+  for (let i = s0; i < s1; i++) {
+    const t = (i - s0) / RATE, f = f0 * Math.pow(f1 / f0, t / dur);
+    phase += 2 * Math.PI * f / RATE;
+    buf[i] += Math.sin(phase) * vol * Math.min(1, t / 0.004) * Math.exp(-t / (dur * (decay || 0.45)));
+  }
+}
+function noiseAdd(buf, start, dur, vol, decay) {
+  const s0 = Math.floor(start * RATE), s1 = Math.min(buf.length, Math.floor((start + dur) * RATE));
+  for (let i = s0; i < s1; i++) {
+    const t = (i - s0) / RATE;
+    buf[i] += (Math.random() * 2 - 1) * vol * Math.exp(-t / (dur * (decay || 0.4)));
+  }
+}
+/* encode a Float32 buffer as 16-bit PCM WAV, return a Blob URL */
+function wavUrl(buf) {
+  const n = buf.length, ab = new ArrayBuffer(44 + n * 2), dv = new DataView(ab);
+  const w = function (o, s) { for (let i = 0; i < s.length; i++) dv.setUint8(o + i, s.charCodeAt(i)); };
+  w(0, 'RIFF'); dv.setUint32(4, 36 + n * 2, true); w(8, 'WAVE'); w(12, 'fmt ');
+  dv.setUint32(16, 16, true); dv.setUint16(20, 1, true); dv.setUint16(22, 1, true);
+  dv.setUint32(24, RATE, true); dv.setUint32(28, RATE * 2, true);
+  dv.setUint16(32, 2, true); dv.setUint16(34, 16, true); w(36, 'data'); dv.setUint32(40, n * 2, true);
+  let o = 44;
+  for (let i = 0; i < n; i++) {
+    const x = Math.max(-1, Math.min(1, buf[i]));
+    dv.setInt16(o, x < 0 ? x * 0x8000 : x * 0x7FFF, true); o += 2;
+  }
+  // Encode as a base64 data: URI rather than a blob: URL — Safari rejects
+  // blob: media from a file:// (null) origin with NotSupportedError, but data:
+  // URIs play everywhere (file://, http, https).
+  const bytes = new Uint8Array(ab);
+  let bin = '';
+  for (let i = 0; i < bytes.length; i += 0x8000) {
+    bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+  }
+  return 'data:audio/wav;base64,' + btoa(bin);
+}
+
+/* Pre-encoded AAC clips — this Safari rejects WAV (canPlayType wav:NO) but plays
+   AAC/MP4. Embedded as data: URIs so the game stays a single file. */
+const SND_FLAP  = 'data:audio/mp4;base64,__FLAP_B64__';
+const SND_CHIME = 'data:audio/mp4;base64,__CHIME_B64__';
+const SND_THUD  = 'data:audio/mp4;base64,__THUD_B64__';
+
+let aFlap, aChime, aThud;
+function buildSounds() {
+  try {
+    aFlap  = new Audio(SND_FLAP);
+    aChime = new Audio(SND_CHIME);
+    aThud  = new Audio(SND_THUD);
+    [aFlap, aChime, aThud].forEach(function (a) { a.preload = 'auto'; });
+  } catch (e) { audioErr = String((e && e.message) || e).slice(0, 48); }
+}
+buildSounds();
+
+/* On the first user gesture, "unlock" each clip by playing it silently — Safari
+   then allows later programmatic plays. */
+function primeAudio() {
+  if (audioPrimed || !aFlap) return;
+  audioPrimed = true;
+  [aFlap, aChime, aThud].forEach(function (a) {
+    try {
+      a.volume = 0;
+      const p = a.play();
+      if (p && p.catch) p.catch(function (e) { audioErr = 'prime:' + (e && e.name || e); });
+    } catch (e) { audioErr = 'prime!:' + (e && e.name || e); }
+  });
+  setTimeout(function () { [aFlap, aChime, aThud].forEach(function (a) { if (a) a.volume = 1; }); }, 450);
+}
+function playClip(a) {
+  if (muted || !a) return;
+  try {
+    a.currentTime = 0;
+    const p = a.play();
+    if (p && p.catch) p.catch(function (e) { audioErr = 'play:' + (e && e.name || e); });
+  } catch (e) { audioErr = 'play!:' + (e && e.name || e); }
+}
+function sFlap()  { playClip(aFlap); }
+function sChime() { playClip(aChime); }
+function sThud()  { playClip(aThud); }
+
+/* Prime on the first of any of these (covers mouse, touch, keyboard). */
+['pointerdown', 'mousedown', 'touchend', 'keydown', 'click'].forEach(function (ev) {
+  window.addEventListener(ev, primeAudio);
+});
+
+/* TEMP: which audio formats does this browser admit to supporting? */
+const canPlay = (function () {
+  try {
+    const a = document.createElement('audio');
+    return 'fmt wav:' + (a.canPlayType('audio/wav') || 'NO') +
+           ' mp3:' + (a.canPlayType('audio/mpeg') || 'NO') +
+           ' aac:' + (a.canPlayType('audio/mp4') || 'NO');
+  } catch (e) { return 'fmt err:' + (e && e.name || e); }
+})();
+
+/* ---------- Mute button ---------- */
+const muteBtn = document.getElementById('mute');
+function renderMute() { muteBtn.textContent = muted ? '🔇' : '🔊'; }
+renderMute();
+muteBtn.addEventListener('pointerdown', function (e) {
+  e.preventDefault();
+  e.stopPropagation();            // don't let a mute tap also flap the bird
+  primeAudio();
+  muted = !muted;
+  STORE.muted = muted;
+  renderMute();
+});
+
+/* ---------- Tuning (all in units / second) ---------- */
+const GRAVITY = 1500, FLAP_V = -430, MAX_FALL = 600;
+const PIPE_W = 58, PIPE_SPEED0 = 120;
+const GAP0 = 178, GAP_MIN = 132;     // vertical gap shrinks gently with score
+const PIPE_GAP_X = 220;              // horizontal spacing between pipe pairs (px)
+
+function pipeSpeed() { return PIPE_SPEED0 + Math.min(80, score * 2.4); }
+function gapSize()   { return Math.max(GAP_MIN, GAP0 - score * 2.4); }
+
+/* ---------- Game state ---------- */
+const bird = { x: W * 0.30, y: H * 0.45, vy: 0, r: 14, rot: 0 };
+let pipes = [];
+let score = 0, best = STORE.best;
+let state = 'menu';            // 'menu' | 'play' | 'over'
+let groundX = 0, overTimer = 0, flash = 0, t = 0, distSince = 0, newBest = false, landed = false;
+
+function spawnPipe() {
+  const gap = gapSize();
+  const margin = 48;
+  const minTop = margin;
+  const maxTop = FLOOR_Y - margin - gap;
+  const gapY = minTop + Math.random() * Math.max(10, maxTop - minTop);
+  pipes.push({ x: W + PIPE_W, gapY: gapY, gap: gap, passed: false });
+}
+
+function reset() {
+  bird.y = H * 0.45; bird.vy = 0; bird.rot = 0;
+  pipes = []; score = 0; groundX = 0; distSince = 0; landed = false;
+}
+function startGame() { reset(); state = 'play'; flap(); }
+function flap() { bird.vy = FLAP_V; sFlap(); }
+function gameOver() {
+  state = 'over'; overTimer = 0; flash = 1; landed = false;  // thump plays later, on ground impact
+  newBest = score > best;
+  if (newBest) { best = score; STORE.best = best; }
+}
+
+/* ---------- Input — tap / click / Space all map to "flap" ---------- */
+function onTap() {
+  primeAudio();
+  if (state === 'menu') startGame();
+  else if (state === 'play') flap();
+  else if (state === 'over' && overTimer > 0.4) state = 'menu';
+}
+window.addEventListener('pointerdown', onTap);
+window.addEventListener('keydown', function (e) {
+  if (e.code === 'Space' || e.code === 'ArrowUp' || e.key === ' ' || e.key === 'ArrowUp') {
+    e.preventDefault();         // stop Space/Arrow from scrolling the page
+    onTap();
+  }
+});
+window.addEventListener('contextmenu', function (e) { e.preventDefault(); });
+document.addEventListener('gesturestart', function (e) { e.preventDefault(); }); // block iOS pinch-zoom
+
+/* ---------- Collision (circle vs rect) ---------- */
+function circleRect(cx, cy, r, rx, ry, rw, rh) {
+  const nx = clamp(cx, rx, rx + rw);
+  const ny = clamp(cy, ry, ry + rh);
+  const dx = cx - nx, dy = cy - ny;
+  return dx * dx + dy * dy <= r * r;
+}
+function collides() {
+  if (bird.y + bird.r >= FLOOR_Y) { bird.y = FLOOR_Y - bird.r; return true; }
+  for (const p of pipes) {
+    if (bird.x + bird.r < p.x || bird.x - bird.r > p.x + PIPE_W) continue;
+    if (circleRect(bird.x, bird.y, bird.r, p.x, 0, PIPE_W, p.gapY)) return true;
+    if (circleRect(bird.x, bird.y, bird.r, p.x, p.gapY + p.gap, PIPE_W, FLOOR_Y - (p.gapY + p.gap))) return true;
+  }
+  return false;
+}
+
+/* ---------- Update (delta-time => identical at 60 Hz and 120 Hz) ---------- */
+function update(dt) {
+  t += dt;
+  if (flash > 0) flash = Math.max(0, flash - dt * 2.5);
+
+  if (state === 'menu') {
+    bird.y = H * 0.45 + Math.sin(t * 3) * 6;   // gentle idle bob
+    bird.rot = Math.sin(t * 3) * 0.1;
+    groundX -= PIPE_SPEED0 * dt;
+  } else if (state === 'play') {
+    bird.vy = Math.min(bird.vy + GRAVITY * dt, MAX_FALL);
+    bird.y += bird.vy * dt;
+    if (bird.y - bird.r < 0) { bird.y = bird.r; bird.vy = 0; } // bonk the ceiling
+    bird.rot = clamp(bird.vy / 520, -0.5, 1.5);
+
+    const sp = pipeSpeed();
+    for (const p of pipes) p.x -= sp * dt;
+
+    distSince += sp * dt;
+    if (pipes.length === 0 || distSince >= PIPE_GAP_X) { spawnPipe(); distSince = 0; }
+    while (pipes.length && pipes[0].x + PIPE_W < 0) pipes.shift();
+
+    for (const p of pipes) {
+      if (!p.passed && p.x + PIPE_W < bird.x) { p.passed = true; score++; sChime(); }
+    }
+    groundX -= sp * dt;
+    if (collides()) gameOver();
+  } else if (state === 'over') {
+    overTimer += dt;
+    if (bird.y + bird.r < FLOOR_Y) {            // let the bird tumble to the ground
+      bird.vy = Math.min(bird.vy + GRAVITY * dt, MAX_FALL);
+      bird.y += bird.vy * dt;
+      bird.rot = Math.min(bird.rot + dt * 3, 1.57);
+    } else {
+      bird.y = FLOOR_Y - bird.r;
+      if (!landed) { landed = true; sThud(); }   // crashing thump on ground impact
+    }
+  }
+  groundX = groundX % 48;
+}
+
+/* ---------- Rendering ---------- */
+function draw() {
+  const sky = ctx.createLinearGradient(0, 0, 0, H);
+  sky.addColorStop(0, '#4ec0ca'); sky.addColorStop(1, '#5fcad2');
+  ctx.fillStyle = sky; ctx.fillRect(0, 0, W, H);
+
+  drawClouds();
+  for (const p of pipes) drawPipe(p);
+  drawGround();
+  drawBird();
+  drawUI();
+
+  if (flash > 0) {
+    ctx.fillStyle = 'rgba(255,255,255,' + (flash * 0.6) + ')';
+    ctx.fillRect(0, 0, W, H);
+  }
+  drawAudioDebug();   // TEMP diagnostic — removed once sound is confirmed
+}
+
+/* TEMP: on-screen audio status to diagnose Safari. Remove after sound works. */
+function drawAudioDebug() {
+  const s = 'snd: ' + (aFlap ? 'built' : 'none') +
+            ' | primed:' + (audioPrimed ? 'y' : 'n') +
+            ' | mute:' + (muted ? 'y' : 'n') +
+            (audioErr ? ' | ERR:' + audioErr : '');
+  ctx.font = '12px system-ui, -apple-system, sans-serif';
+  ctx.textAlign = 'left'; ctx.textBaseline = 'top';
+  const lines = [s, canPlay];
+  let y = 4;
+  for (let k = 0; k < lines.length; k++) {
+    const wln = ctx.measureText(lines[k]).width + 12;
+    ctx.fillStyle = 'rgba(0,0,0,0.6)';
+    ctx.fillRect(4, y, wln, 19);
+    ctx.fillStyle = '#fff';
+    ctx.fillText(lines[k], 10, y + 3);
+    y += 21;
+  }
+}
+
+function puff(x, y, s) {
+  ctx.beginPath();
+  ctx.arc(x, y, 14 * s, 0, Math.PI * 2);
+  ctx.arc(x + 16 * s, y + 3 * s, 18 * s, 0, Math.PI * 2);
+  ctx.arc(x + 34 * s, y, 13 * s, 0, Math.PI * 2);
+  ctx.arc(x + 16 * s, y + 10 * s, 16 * s, 0, Math.PI * 2);
+  ctx.fill();
+}
+function drawClouds() {
+  ctx.fillStyle = 'rgba(255,255,255,0.82)';
+  const base = (-t * 14) % (W + 140);
+  for (let i = 0; i < 3; i++) {
+    let x = (base + i * 150) % (W + 140);
+    if (x < 0) x += (W + 140);
+    puff(x - 70, 78 + (i % 2) * 44, 1);
+  }
+}
+
+function drawPipeSeg(x, y, h, lipBottom) {
+  if (h <= 0) return;
+  const w = PIPE_W;
+  const grad = ctx.createLinearGradient(x, 0, x + w, 0);
+  grad.addColorStop(0, '#2f7a1e');
+  grad.addColorStop(0.18, '#7fd35a');
+  grad.addColorStop(0.45, '#57b23a');
+  grad.addColorStop(0.75, '#3f8f28');
+  grad.addColorStop(1, '#2a6b1a');
+  ctx.fillStyle = grad;
+  ctx.fillRect(x, y, w, h);
+  ctx.strokeStyle = '#23571a'; ctx.lineWidth = 2;
+  ctx.strokeRect(x + 1, y + 1, w - 2, h - 2);
+
+  const capH = 26, capW = w + 8, capX = x - 4;
+  const capY = lipBottom ? (y + h - capH) : y;
+  const cg = ctx.createLinearGradient(capX, 0, capX + capW, 0);
+  cg.addColorStop(0, '#2f7a1e');
+  cg.addColorStop(0.18, '#8ad968');
+  cg.addColorStop(0.45, '#5cb83e');
+  cg.addColorStop(0.75, '#418f2a');
+  cg.addColorStop(1, '#2a6b1a');
+  ctx.fillStyle = cg;
+  ctx.fillRect(capX, capY, capW, capH);
+  ctx.strokeStyle = '#23571a'; ctx.lineWidth = 2;
+  ctx.strokeRect(capX + 1, capY + 1, capW - 2, capH - 2);
+}
+function drawPipe(p) {
+  drawPipeSeg(p.x, 0, p.gapY, true);                                     // top
+  drawPipeSeg(p.x, p.gapY + p.gap, FLOOR_Y - (p.gapY + p.gap), false);   // bottom
+}
+
+function drawGround() {
+  ctx.fillStyle = '#ded895'; ctx.fillRect(0, FLOOR_Y, W, GROUND_H);
+  ctx.fillStyle = '#73bf2e'; ctx.fillRect(0, FLOOR_Y, W, 12);
+  ctx.fillStyle = '#5a9e22'; ctx.fillRect(0, FLOOR_Y + 12, W, 4);
+  ctx.fillStyle = '#cdbf6f';
+  const period = 48;
+  let off = groundX % period; if (off > 0) off -= period;
+  for (let x = off; x < W + period; x += period) {
+    ctx.fillRect(x, FLOOR_Y + 16, 24, GROUND_H - 16);
+  }
+  ctx.fillStyle = '#c2b25e'; ctx.fillRect(0, FLOOR_Y + 16, W, 3);
+}
+
+function drawBird() {
+  ctx.save();
+  ctx.translate(bird.x, bird.y);
+  ctx.rotate(bird.rot);
+  const r = bird.r;
+  ctx.fillStyle = '#fada3a'; ctx.strokeStyle = '#000'; ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.arc(0, 0, r, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+  ctx.fillStyle = '#fff0a6';
+  ctx.beginPath(); ctx.arc(-2, 4, r * 0.62, 0, Math.PI * 2); ctx.fill();
+  const wy = Math.sin(t * 18) * 3;
+  ctx.fillStyle = '#f3c233'; ctx.strokeStyle = '#000'; ctx.lineWidth = 1.5;
+  ctx.beginPath(); ctx.ellipse(-3, 3 + wy, 7.5, 5, 0.3, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+  ctx.fillStyle = '#fff'; ctx.beginPath(); ctx.arc(6, -5, 5.2, 0, Math.PI * 2); ctx.fill();
+  ctx.strokeStyle = '#000'; ctx.lineWidth = 1.5; ctx.stroke();
+  ctx.fillStyle = '#000'; ctx.beginPath(); ctx.arc(7.6, -5, 2.1, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = '#f0832a'; ctx.strokeStyle = '#000'; ctx.lineWidth = 1.5;
+  ctx.beginPath(); ctx.moveTo(r - 3, -3); ctx.lineTo(r + 9, 1); ctx.lineTo(r - 3, 5); ctx.closePath();
+  ctx.fill(); ctx.stroke();
+  ctx.restore();
+}
+
+function txt(str, x, y, size, fill, stroke) {
+  ctx.font = '900 ' + size + 'px "Arial Black", Impact, system-ui, sans-serif';
+  ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  ctx.lineJoin = 'round';
+  if (stroke !== false) {
+    ctx.lineWidth = Math.max(2, size * 0.16);
+    ctx.strokeStyle = '#3a2a14';
+    ctx.strokeText(str, x, y);
+  }
+  ctx.fillStyle = fill || '#fff';
+  ctx.fillText(str, x, y);
+}
+function roundRect(x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.arcTo(x + w, y, x + w, y + h, r);
+  ctx.arcTo(x + w, y + h, x, y + h, r);
+  ctx.arcTo(x, y + h, x, y, r);
+  ctx.arcTo(x, y, x + w, y, r);
+  ctx.closePath();
+}
+function drawUI() {
+  if (state === 'play' || state === 'over') txt(String(score), W / 2, 78, 46);
+
+  if (state === 'menu') {
+    txt('FLAPPY BIRD', W / 2, H * 0.26, 36, '#ffd23a');
+    if (Math.floor(t * 2) % 2 === 0) txt('TAP  or  SPACE', W / 2, H * 0.52, 22, '#fff');
+    txt('Best  ' + best, W / 2, H * 0.52 + 40, 18, '#fff');
+  }
+
+  if (state === 'over') {
+    ctx.fillStyle = 'rgba(0,0,0,0.28)'; ctx.fillRect(0, 0, W, H);
+    const pw = 250, ph = 150, px = (W - pw) / 2, py = H * 0.30;
+    roundRect(px, py, pw, ph, 12);
+    ctx.fillStyle = '#ded4b0'; ctx.fill();
+    ctx.lineWidth = 3; ctx.strokeStyle = '#5a4a2a'; ctx.stroke();
+    txt('GAME OVER', W / 2, py - 28, 30, '#ffd23a');
+    txt('SCORE', px + pw * 0.30, py + 38, 15, '#7a5a2a', false);
+    txt(String(score), px + pw * 0.30, py + 72, 30, '#fff');
+    txt('BEST', px + pw * 0.70, py + 38, 15, '#7a5a2a', false);
+    txt(String(best), px + pw * 0.70, py + 72, 30, '#fff');
+    if (newBest && score > 0) txt('NEW BEST!', W / 2, py + ph - 16, 16, '#e85d2a');
+    if (Math.floor(t * 2) % 2 === 0) txt('Tap to play again', W / 2, py + ph + 34, 18, '#fff');
+  }
+}
+
+/* ---------- Main loop ---------- */
+let last = performance.now();
+function loop(now) {
+  let dt = (now - last) / 1000;
+  last = now;
+  if (dt > 0.05) dt = 0.05;     // clamp big hitches (tab blur, backgrounding)
+  update(dt);
+  draw();
+  requestAnimationFrame(loop);
+}
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
